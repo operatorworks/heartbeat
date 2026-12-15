@@ -2,7 +2,7 @@
 
 Tiny local lifecycle records for agent sessions. Python 3.8+ stdlib, Linux and
 macOS; no daemon, package install, sudo, or network service. MIT licensed.
-Owned by Matt Spurlin; repository: `operatorworks/heartbeat` (private).
+Part of [operatorworks](https://github.com/operatorworks): open source tools for running agents. MIT licensed.
 
 ```sh
 ./install.sh                    # default: ~/.local/bin
