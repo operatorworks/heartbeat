@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Local session lifecycle records, with no daemon or third-party dependencies."""
+import argparse
+import datetime
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def timestamp():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+
+def identity(pid):
+    """Return a process birth token; zombies count as dead. Works on macOS/Linux."""
+    try:
+        if sys.platform.startswith('linux'):
+            # starttime (clock ticks since boot) avoids PID reuse, even within a second.
+            stat = Path('/proc', str(pid), 'stat').read_text()
+            fields = stat[stat.rfind(')') + 2:].split()
+            return None if fields[0] in ('Z', 'X') else fields[19]
+        result = subprocess.run(
+            ['ps', '-p', str(pid), '-o', 'lstart=', '-o', 'stat='],
+            capture_output=True, text=True, timeout=3, check=False,
+            env=dict(os.environ, LC_ALL='C', TZ='UTC'),
+        )
+        fields = result.stdout.split()
+        if result.returncode or len(fields) < 6 or fields[-1].startswith('Z'):
+            return None
+        return ' '.join(fields[:-1])
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def boot_id():
+    if sys.platform.startswith('linux'):
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    result = subprocess.run(['sysctl', '-n', 'kern.boottime'],
+                            capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+def alive(record, key):
+    pid = record.get(key)
+    token = record.get(key + '_identity')
+    return bool(pid and token and identity(pid) == token)
+
+
+def classified(record, stale_after=None):
+    if record['state'] == 'exited':
+        return dict(record)
+    age = max(0, time.time() - record['heartbeat_at'])
+    threshold = stale_after if stale_after is not None else record['stale_after']
+    if record['boot_id'] != boot_id() or not alive(record, 'wrapper_pid') or not alive(record, 'pid'):
+        state = 'lost'
+    elif age > threshold:
+        state = 'stale'
+    else:
+        state = 'running'
+    return dict(record, state=state, heartbeat_age_seconds=round(age, 3))
+
+
+def save(path, record):
+    fd, temporary = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as stream:
+            json.dump(record, stream, indent=2)
+            stream.write('\n')
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def valid_name(value):
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', value):
+        raise argparse.ArgumentTypeError('name must be 1–128 letters, digits, dots, underscores or hyphens')
+    return value
+
+
+def positive(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError('must be a positive finite number')
+    return number
+
+
+def tmux_session():
+    pane = os.environ.get('TMUX_PANE')
+    if not pane:
+        return None
+    try:
+        return subprocess.check_output(
+            ['tmux', 'display-message', '-p', '-t', pane, '#S'], text=True,
+            stderr=subprocess.DEVNULL, timeout=3).strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def run(args, root):
+    command = args.command
+    if command[:1] == ['--']:
+        command = command[1:]
+    if not command:
+        raise ValueError('a command is required after --')
+    directory = str(Path(args.dir).expanduser().resolve(strict=True))
+    if not Path(directory).is_dir():
+        raise ValueError('--dir must be a directory')
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = root / (args.name + '.json')
+    # The lock survives record replacement and is released even on SIGKILL.
+    with (root / (args.name + '.lock')).open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('a wrapper already owns this name') from None
+        if path.exists():
+            previous = json.loads(path.read_text())
+            if (previous['state'] != 'exited' and previous['boot_id'] == boot_id()
+                    and (alive(previous, 'pid') or alive(previous, 'wrapper_pid'))):
+                raise ValueError('a live process still uses this name')
+        session = tmux_session()
+        launch = shlex.join(command)
+        record = dict(version=1, name=args.name, machine=args.machine,
+                      tmux_session=session, folder=directory, command=command,
+                      launch_command=launch,
+                      resume_command=('tmux attach-session -t ' + shlex.quote(session)
+                                      if session else 'cd ' + shlex.quote(directory) + ' && ' + launch),
+                      pid=None, pid_identity=None, wrapper_pid=os.getpid(),
+                      wrapper_pid_identity=identity(os.getpid()), boot_id=boot_id(),
+                      started_at=timestamp(), ended_at=None, heartbeat_at=time.time(),
+                      interval=args.interval, stale_after=args.stale_after,
+                      log_path=str(root / (args.name + '.log')), state='running',
+                      exit_code=None, notify_command=args.notify, notify_exit_code=None)
+        # Save the locator before launching; a failed exec is a recorded exit (127).
+        save(path, record)
+        with open(record['log_path'], 'a', encoding='utf-8') as log:
+            def event(note):
+                log.write(timestamp() + ' ' + note + '\n')
+                log.flush()
+
+            event('start ' + launch)
+            child = None
+            old_handlers = {}
+
+            def forward(signum, _frame):
+                if child is not None and child.poll() is None:
+                    try:
+                        child.send_signal(signum)
+                    except ProcessLookupError:
+                        pass
+
+            try:
+                for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                    old_handlers[sig] = signal.signal(sig, forward)
+                try:
+                    child = subprocess.Popen(command, cwd=directory)
+                except OSError as error:
+                    event('launch failed: ' + str(error))
+                    code = 127
+                else:
+                    record.update(pid=child.pid, pid_identity=identity(child.pid))
+                    while True:
+                        record['heartbeat_at'] = time.time()
+                        save(path, record)
+                        try:
+                            code = child.wait(timeout=args.interval)
+                            break
+                        except subprocess.TimeoutExpired:
+                            pass
+                    if code < 0:
+                        code = 128 - code
+                record.update(state='exited', exit_code=code, ended_at=timestamp(),
+                              heartbeat_at=time.time())
+                save(path, record)
+                event('exit ' + str(code))
+                if args.notify:
+                    status = 'done' if code == 0 else 'failed'
+                    note = 'exit code ' + str(code)
+                    try:
+                        result = subprocess.run(
+                            ['/bin/sh', '-c', args.notify + ' "$@"', 'heartbeat-notify',
+                             args.name, status, str(path), note], cwd=directory,
+                            stdout=log, stderr=log, timeout=30)
+                        record['notify_exit_code'] = result.returncode
+                    except subprocess.TimeoutExpired:
+                        record['notify_error'] = 'hook timed out after 30 seconds'
+                    except OSError as error:
+                        record['notify_error'] = str(error)
+                    save(path, record)
+                    event('notify finished')
+                return code
+            finally:
+                for sig, handler in old_handlers.items():
+                    signal.signal(sig, handler)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--state-dir', default=os.environ.get('HEARTBEAT_HOME', '~/.heartbeat'))
+    sub = parser.add_subparsers(dest='action', required=True)
+    launch = sub.add_parser('run')
+    launch.add_argument('--name', type=valid_name, required=True)
+    launch.add_argument('--dir', required=True)
+    launch.add_argument('--machine', default='local')
+    launch.add_argument('--interval', type=positive, default=5.0)
+    launch.add_argument('--stale-after', type=positive, default=30.0)
+    launch.add_argument('--notify', help='shell command; receives name, done|failed, state path, note')
+    launch.add_argument('command', nargs=argparse.REMAINDER)
+    for action in ('ls', 'show'):
+        query = sub.add_parser(action)
+        if action == 'show':
+            query.add_argument('name', type=valid_name)
+        query.add_argument('--json', action='store_true')
+        query.add_argument('--stale-after', type=positive)
+    args = parser.parse_args()
+    root = Path(args.state_dir).expanduser().resolve()
+    try:
+        if args.action == 'run':
+            if args.stale_after <= args.interval:
+                raise ValueError('--stale-after must exceed --interval')
+            return run(args, root)
+        paths = [root / (args.name + '.json')] if args.action == 'show' else sorted(root.glob('*.json'))
+        records = [classified(json.loads(path.read_text()), args.stale_after) for path in paths]
+        if args.json or args.action == 'show':
+            print(json.dumps(records[0] if args.action == 'show' else records, indent=2))
+        else:
+            print('NAME\tSTATE\tEXIT\tMACHINE\tTMUX\tPID\tFOLDER\tRESUME')
+            for r in records:
+                print('\t'.join(str(r.get(k) if r.get(k) is not None else '-') for k in
+                                ('name', 'state', 'exit_code', 'machine', 'tmux_session', 'pid', 'folder', 'resume_command')))
+        return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print('heartbeat: ' + str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
