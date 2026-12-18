@@ -84,7 +84,7 @@ class HeartbeatTests(unittest.TestCase):
         self.assertEqual(record['state'], 'exited')
         self.assertEqual(record['exit_code'], 7)
         self.assertEqual(record['machine'], 'test-machine')
-        self.assertEqual(record['folder'], str(self.root))
+        self.assertEqual(record['folder'], str(self.root.resolve()))
         self.assertEqual(record['command'], [sys.executable, '-c', 'import sys; sys.exit(7)'])
         self.assertIn('sys.exit(7)', record['resume_command'])
         self.assertTrue(record['ended_at'])
@@ -99,7 +99,7 @@ class HeartbeatTests(unittest.TestCase):
             result = self.run_cli(*self.launch_args('notify', 'raise SystemExit(' + str(code) + ')', '--notify', notify))
             self.assertEqual(result.returncode, code, result.stderr)
             arguments = json.loads(target.read_text())
-            self.assertEqual(arguments, ['notify', status, str(self.state / 'notify.json'), 'exit code ' + str(code)])
+            self.assertEqual(arguments, ['notify', status, str((self.state / 'notify.json').resolve()), 'exit code ' + str(code)])
             self.assertEqual(self.show('notify')['notify_exit_code'], 0)
 
     def test_failed_hook_preserves_child_exit(self):
